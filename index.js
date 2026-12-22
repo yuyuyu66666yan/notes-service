@@ -58,6 +58,7 @@
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
@@ -98,6 +99,28 @@ const WARM_MAX_AGE_MS = envNum(process.env.WARM_MAX_AGE_MS, 60 * 1000);
 const STARTED_AT = Date.now();
 
 let LINES = {}; // path -> {uuidBuf, ur_host, ur_port}
+let TROJAN = {}; // trojan path -> line (with trojanHash)
+
+// Trojan-over-WS fallback (2026-12-22): Shadowrocket's VLESS client
+// never got traffic through this relay on the user's phone (node
+// reachable, params verified, traffic fell back to direct), while a
+// hand-written VLESS client worked. Trojan-WS is the most natively
+// supported transport in Shadowrocket, so the same service also
+// serves Trojan on a derived path. Password and path derive from the
+// line UUID, so deployment needs no new env vars on the platform.
+function attachTrojan(line, uuidStr, path) {
+  const password = crypto.createHash('sha256').update(String(uuidStr)).digest('hex');
+  line.trojanHash = crypto.createHash('sha224').update(password).digest('hex');
+  line.trojanPath = '/t' + crypto.createHash('sha256')
+    .update(String(uuidStr) + String(path)).digest('hex').slice(0, 16);
+  return line;
+}
+function rebuildTrojan() {
+  TROJAN = {};
+  for (const line of Object.values(LINES)) {
+    if (line.trojanPath) TROJAN[line.trojanPath] = line;
+  }
+}
 
 function uuidBytes(u) {
   const hex = String(u).replace(/-/g, '');
@@ -261,12 +284,15 @@ function fetchConfig(url, redirectsLeft) {
         for (const [id, l] of Object.entries(cfg.lines || {})) {
           const ub = uuidBytes(l.uuid);
           if (ub && l.path && l.ur_host && l.ur_port) {
-            next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
+            next[l.path] = attachTrojan(
+              { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id },
+              l.uuid, l.path);
           }
         }
         if (Object.keys(next).length) {
           settled = true;
           LINES = next;
+          rebuildTrojan();
           fetchFailures = 0;
           console.log('config loaded:', Object.keys(next).join(','));
           warmSyncPools();
@@ -284,7 +310,12 @@ function fetchConfig(url, redirectsLeft) {
 }
 if (!CONFIG_URL && process.env.LINE_UUID && process.env.LINE_PATH && process.env.UR_HOST && process.env.UR_PORT) {
   const ub = uuidBytes(process.env.LINE_UUID);
-  if (ub) { LINES[process.env.LINE_PATH] = { uuidBuf: ub, ur_host: process.env.UR_HOST, ur_port: Number(process.env.UR_PORT), id: 'us1' }; }
+  if (ub) {
+    LINES[process.env.LINE_PATH] = attachTrojan(
+      { uuidBuf: ub, ur_host: process.env.UR_HOST, ur_port: Number(process.env.UR_PORT), id: 'us1' },
+      process.env.LINE_UUID, process.env.LINE_PATH);
+    rebuildTrojan();
+  }
 } else fetchConfig();
 
 const server = http.createServer((req, res) => {
@@ -308,8 +339,21 @@ wss.on('close', () => clearInterval(heartbeat));
 server.on('upgrade', (req, socket, head) => {
   let pathname;
   try { pathname = new URL(req.url, 'http://x').pathname; } catch { socket.destroy(); return; }
-  if (!LINES[pathname]) { socket.destroy(); return; }
-  req._line = LINES[pathname];
+  const line = LINES[pathname] || TROJAN[pathname];
+  if (!line) { socket.destroy(); return; }
+  req._line = line;
+  req._proto = LINES[pathname] ? 'vless' : 'trojan';
+  // WS early data: some clients put the first payload base64url-encoded
+  // in Sec-WebSocket-Protocol. Recover it or the header never arrives.
+  const proto = req.headers['sec-websocket-protocol'];
+  if (proto) {
+    try {
+      const b64 = String(proto).split(',')[0].trim()
+        .replace(/-/g, '+').replace(/_/g, '/');
+      const early = Buffer.from(b64, 'base64');
+      if (early.length) req._early = early;
+    } catch {}
+  }
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 
@@ -502,19 +546,264 @@ function dialViaProxy(line, host, port, cb, isProbe) {
   launch();
 }
 
-wss.on('connection', (ws, req) => {
-  ws.isAlive = true;
-  ws.on('pong', () => { ws.isAlive = true; });
+// --- DNS over TCP -------------------------------------------------------
+// Phone clients in global-proxy mode send DNS as UDP. The upstream
+// CONNECT path is TCP-only, so answer DNS by relaying the query over
+// TCP to the requested resolver (or 8.8.8.8) through the same exit.
+// cb(err, responseBuffer) with the raw DNS response message.
+function dnsOverTcp(line, resolverHost, query, cb) {
+  const host = resolverHost && resolverHost !== '0.0.0.0' ? resolverHost : '8.8.8.8';
+  let settled = false;
+  const done = (e, r) => { if (!settled) { settled = true; cb(e, r); } };
+  // Upstream edges may refuse CONNECT to port 53; fall back to DoH
+  // through the same exit after a short wait.
+  const fallbackTimer = setTimeout(() => dnsOverHttps(line, query, done), 8000);
+  dialViaProxy(line, host, 53, (err, sock) => {
+    if (err) { clearTimeout(fallbackTimer); return dnsOverHttps(line, query, done); }
+    let buf = Buffer.alloc(0);
+    let doneInner = false;
+    const finish = (e, resp) => {
+      if (doneInner) return;
+      doneInner = true;
+      clearTimeout(fallbackTimer);
+      sock.destroy();
+      if (e) dnsOverHttps(line, query, done);
+      else done(null, resp);
+    };
+    const lenBuf = Buffer.alloc(2);
+    lenBuf.writeUInt16BE(query.length);
+    sock.write(Buffer.concat([lenBuf, query]));
+    sock.on('data', (d) => {
+      buf = Buffer.concat([buf, d]);
+      if (buf.length < 2) return;
+      const need = 2 + buf.readUInt16BE(0);
+      if (buf.length >= need) finish(null, buf.subarray(2, need));
+    });
+    sock.on('error', (e) => finish(e));
+    sock.on('close', () => finish(new Error('dns tcp closed')));
+    sock.setTimeout(10000, () => finish(new Error('dns tcp timeout')));
+  });
+}
+
+// DoH fallback: POST the raw DNS message to dns.google through the
+// same upstream exit (TLS inside the CONNECT tunnel).
+function dnsOverHttps(line, query, cb) {
+  dialViaProxy(line, 'dns.google', 443, (err, sock) => {
+    if (err) return cb(err);
+    const tlsSock = tls.connect({ socket: sock, servername: 'dns.google' }, () => {
+      tlsSock.write(
+        'POST /dns-query HTTP/1.1\r\nHost: dns.google\r\n' +
+        'Content-Type: application/dns-message\r\n' +
+        'Accept: application/dns-message\r\n' +
+        `Content-Length: ${query.length}\r\nConnection: close\r\n\r\n`);
+      tlsSock.write(query);
+    });
+    let buf = Buffer.alloc(0);
+    let done = false;
+    const finish = (e, resp) => {
+      if (done) return;
+      done = true;
+      tlsSock.destroy();
+      cb(e, resp);
+    };
+    tlsSock.on('data', (d) => { buf = Buffer.concat([buf, d]); });
+    tlsSock.on('end', () => {
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx === -1) return finish(new Error('doh bad resp'));
+      const head = buf.subarray(0, idx).toString('latin1');
+      if (!/^HTTP\/1\.[01] 200/.test(head)) return finish(new Error('doh status'));
+      let body = buf.subarray(idx + 4);
+      if (/transfer-encoding:\s*chunked/i.test(head)) {
+        const chunks = [];
+        let off = 0;
+        for (;;) {
+          const eol = body.indexOf('\r\n', off);
+          if (eol === -1) break;
+          const size = parseInt(body.subarray(off, eol).toString('latin1'), 16);
+          if (!size) break;
+          chunks.push(body.subarray(eol + 2, eol + 2 + size));
+          off = eol + 2 + size + 2;
+        }
+        body = Buffer.concat(chunks);
+      }
+      finish(null, body);
+    });
+    tlsSock.on('error', (e) => finish(e));
+    tlsSock.setTimeout(15000, () => finish(new Error('doh timeout')));
+  });
+}
+
+// Parse a SOCKS-style address at buf[off]; addrType coding differs per
+// protocol (vless: 1=v4 2=domain 3=v6; trojan: 1=v4 3=domain 4=v6).
+// Returns {host, next} or null when more bytes are needed, throws on
+// a bad type.
+function parseAddr(buf, off, proto) {
+  const t = buf[off];
+  const v4 = 1;
+  const domain = proto === 'trojan' ? 3 : 2;
+  const v6 = proto === 'trojan' ? 4 : 3;
+  if (t === v4) {
+    if (buf.length < off + 5) return null;
+    return { host: [...buf.subarray(off + 1, off + 5)].join('.'), next: off + 5 };
+  }
+  if (t === domain) {
+    if (buf.length < off + 2) return null;
+    const len = buf[off + 1];
+    if (buf.length < off + 2 + len) return null;
+    return { host: buf.subarray(off + 2, off + 2 + len).toString('utf8'), next: off + 2 + len };
+  }
+  if (t === v6) {
+    if (buf.length < off + 17) return null;
+    const parts = [];
+    for (let i = 0; i < 8; i++) parts.push(buf.readUInt16BE(off + 1 + i * 2).toString(16));
+    return { host: parts.join(':'), next: off + 17 };
+  }
+  throw new Error('bad addr type');
+}
+
+// Trojan over WS: sha224(password) hex + CRLF + cmd + addr + port +
+// CRLF + payload. cmd 1 = TCP connect, cmd 3 = UDP packets
+// (addr + port + len + CRLF + payload, repeated). No response header.
+function handleTrojan(ws, req) {
   const line = req._line;
   let buf = Buffer.alloc(0);
   let remote = null;
   let headerDone = false;
-  let resumeTimer = null;
+  let udpMode = false;
+  const pending = []; // payload arriving while the dial is in flight
 
   function fail() { try { ws.close(); } catch {} if (remote) remote.destroy(); }
 
-  ws.on('message', (data) => {
-    const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+  function onUdpPackets(chunk) {
+    buf = Buffer.concat([buf, chunk]);
+    for (;;) {
+      if (buf.length < 4) return;
+      let addr;
+      try { addr = parseAddr(buf, 0, 'trojan'); } catch { return fail(); }
+      if (!addr) return;
+      const p = addr.next;
+      if (buf.length < p + 4) return;
+      const port = buf.readUInt16BE(p);
+      const len = buf.readUInt16BE(p + 2);
+      if (buf.length < p + 4 + 2 + len) return;
+      const payload = buf.subarray(p + 6, p + 6 + len);
+      buf = buf.subarray(p + 6 + len);
+      if (port === 53) {
+        const query = Buffer.from(payload);
+        dnsOverTcp(line, addr.host, query, (err, resp) => {
+          if (err || !resp || ws.readyState !== ws.OPEN) return;
+          // Reply packet: same addr/port, len, CRLF, payload.
+          const addrBytes = trojanAddrBytes(addr.host);
+          const pkt = Buffer.concat([
+            addrBytes,
+            (() => { const b = Buffer.alloc(2); b.writeUInt16BE(53); return b; })(),
+            (() => { const b = Buffer.alloc(2); b.writeUInt16BE(resp.length); return b; })(),
+            Buffer.from('\r\n'),
+            resp,
+          ]);
+          ws.send(pkt);
+        });
+      }
+      // Non-DNS UDP has no TCP path upstream; drop it.
+    }
+  }
+
+  function onData(chunk) {
+    if (udpMode) return onUdpPackets(chunk);
+    if (headerDone) {
+      if (remote && remote.writable) remote.write(chunk);
+      else pending.push(chunk); // dial still in flight: queue, never drop
+      return;
+    }
+    buf = Buffer.concat([buf, chunk]);
+    if (buf.length > 65536) return fail();
+    if (buf.length < 58) return;
+    const hash = buf.subarray(0, 56).toString('latin1');
+    if (hash !== line.trojanHash) return fail();
+    if (buf[56] !== 0x0d || buf[57] !== 0x0a) return fail();
+    if (buf.length < 59) return;
+    const cmd = buf[58];
+    let addr;
+    try { addr = parseAddr(buf, 59, 'trojan'); } catch { return fail(); }
+    if (!addr) return;
+    const p = addr.next;
+    if (buf.length < p + 4) return;
+    const port = buf.readUInt16BE(p);
+    if (buf[p + 2] !== 0x0d || buf[p + 3] !== 0x0a) return fail();
+    const rest = buf.subarray(p + 4);
+    buf = Buffer.alloc(0);
+    if (cmd === 3) {
+      udpMode = true;
+      headerDone = true;
+      console.log('trojan udp', line.id);
+      if (rest.length) onUdpPackets(rest);
+      return;
+    }
+    if (cmd !== 1) return fail();
+    headerDone = true;
+    console.log('trojan conn', line.id, '->', addr.host + ':' + port);
+    dialViaProxy(line, addr.host, port, (err, sock, proxyRest) => {
+      if (err) return fail();
+      console.log('dial ok', line.id);
+      remote = sock;
+      remote.setTimeout(0);
+      if (proxyRest && proxyRest.length && ws.readyState === ws.OPEN) ws.send(proxyRest);
+      if (rest.length) remote.write(rest);
+      for (const c of pending.splice(0)) remote.write(c);
+      remote.on('data', (d) => { if (ws.readyState === ws.OPEN) ws.send(d); });
+      remote.on('error', fail);
+      remote.on('close', () => { try { ws.close(); } catch {} });
+    });
+  }
+
+  ws.on('message', (data) => onData(Buffer.isBuffer(data) ? data : Buffer.from(data)));
+  ws.on('close', () => { if (remote) remote.destroy(); });
+  ws.on('error', fail);
+  if (req._early) onData(req._early);
+}
+
+function trojanAddrBytes(host) {
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) return Buffer.from([1, +v4[1], +v4[2], +v4[3], +v4[4]]);
+  const name = Buffer.from(host, 'utf8');
+  return Buffer.concat([Buffer.from([3, name.length]), name]);
+}
+
+wss.on('connection', (ws, req) => {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  if (req._proto === 'trojan') return handleTrojan(ws, req);
+  const line = req._line;
+  let buf = Buffer.alloc(0);
+  let remote = null;
+  let headerDone = false;
+  let udpTarget = null; // {host, port} when cmd=2
+  let resumeTimer = null;
+  const pending = [];
+
+  function fail() { try { ws.close(); } catch {} if (remote) remote.destroy(); }
+
+  function onVlessUdp(chunk) {
+    buf = Buffer.concat([buf, chunk]);
+    for (;;) {
+      if (buf.length < 2) return;
+      const len = buf.readUInt16BE(0);
+      if (buf.length < 2 + len) return;
+      const payload = Buffer.from(buf.subarray(2, 2 + len));
+      buf = buf.subarray(2 + len);
+      if (udpTarget.port === 53) {
+        dnsOverTcp(line, udpTarget.host, payload, (err, resp) => {
+          if (err || !resp || ws.readyState !== ws.OPEN) return;
+          const head = Buffer.alloc(2);
+          head.writeUInt16BE(resp.length);
+          ws.send(Buffer.concat([head, resp]));
+        });
+      }
+    }
+  }
+
+  function onData(chunk) {
+    if (udpTarget) return onVlessUdp(chunk);
     if (headerDone) {
       if (remote && remote.writable) {
         if (!remote.write(chunk) && ws._socket) {
@@ -522,6 +811,8 @@ wss.on('connection', (ws, req) => {
           try { ws._socket.pause(); } catch {}
           remote.once('drain', () => { try { ws._socket.resume(); } catch {} });
         }
+      } else {
+        pending.push(chunk); // dial in flight: queue, never drop
       }
       return;
     }
@@ -534,7 +825,7 @@ wss.on('connection', (ws, req) => {
     const base = 18 + addonLen;
     if (buf.length < base + 4) return;
     const cmd = buf[base];
-    if (cmd !== 1) return fail(); // TCP only
+    if (cmd !== 1 && cmd !== 2) return fail(); // TCP, or UDP (DNS)
     const port = buf.readUInt16BE(base + 1);
     const addrType = buf[base + 3];
     let host, headerEnd;
@@ -557,16 +848,27 @@ wss.on('connection', (ws, req) => {
     } else return fail();
 
     headerDone = true;
-    const rest = buf.subarray(headerEnd);
+    const rest = Buffer.from(buf.subarray(headerEnd));
+    buf = Buffer.alloc(0);
+    // Answer the VLESS response header immediately: the upstream dial
+    // can take seconds on a latency tail, and phone clients abandon
+    // the connection (then fall back to direct) if no response comes.
+    ws.send(Buffer.from([0, 0]));
+    if (cmd === 2) {
+      udpTarget = { host, port };
+      console.log('vless udp', line.id, '->', host + ':' + port);
+      if (rest.length) onVlessUdp(rest);
+      return;
+    }
     console.log('vless conn', line.id, '->', host + ':' + port);
     dialViaProxy(line, host, port, (err, sock, proxyRest) => {
       if (err) return fail();
       console.log('dial ok', line.id);
       remote = sock;
       remote.setTimeout(0);
-      ws.send(Buffer.from([0, 0]));
       if (proxyRest && proxyRest.length && ws.readyState === ws.OPEN) ws.send(proxyRest);
       if (rest.length) remote.write(rest);
+      for (const c of pending.splice(0)) remote.write(c);
       remote.on('data', (d) => {
         if (ws.readyState !== ws.OPEN) return;
         ws.send(d);
@@ -587,10 +889,12 @@ wss.on('connection', (ws, req) => {
       remote.on('error', fail);
       remote.on('close', () => { try { ws.close(); } catch {} });
     });
-  });
+  }
 
+  ws.on('message', (data) => onData(Buffer.isBuffer(data) ? data : Buffer.from(data)));
   ws.on('close', () => { if (resumeTimer) clearInterval(resumeTimer); if (remote) remote.destroy(); });
   ws.on('error', fail);
+  if (req._early) onData(req._early);
 });
 
 // --- idle self-probe ----------------------------------------------------
