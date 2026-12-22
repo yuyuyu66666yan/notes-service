@@ -284,7 +284,7 @@ function fetchConfig(url, redirectsLeft) {
 }
 if (!CONFIG_URL && process.env.LINE_UUID && process.env.LINE_PATH && process.env.UR_HOST && process.env.UR_PORT) {
   const ub = uuidBytes(process.env.LINE_UUID);
-  if (ub) { LINES[process.env.LINE_PATH] = { uuidBuf: ub, ur_host: process.env.UR_HOST, ur_port: Number(process.env.UR_PORT), id: 'us1' }; warmSyncPools(); }
+  if (ub) { LINES[process.env.LINE_PATH] = { uuidBuf: ub, ur_host: process.env.UR_HOST, ur_port: Number(process.env.UR_PORT), id: 'us1' }; }
 } else fetchConfig();
 
 const server = http.createServer((req, res) => {
